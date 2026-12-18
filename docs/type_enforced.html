@@ -43,11 +43,11 @@
 
             <h2>Submodules</h2>
             <ul>
-                    <li><a href="type_enforced/cpp.html">cpp</a></li>
                     <li><a href="type_enforced/enforcer.html">enforcer</a></li>
                     <li><a href="type_enforced/module.html">module</a></li>
                     <li><a href="type_enforced/specialized.html">specialized</a></li>
                     <li><a href="type_enforced/utils.html">utils</a></li>
+                    <li><a href="type_enforced/cpp.html">cpp</a></li>
             </ul>
 
 
@@ -1015,10 +1015,10 @@ uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </
 </tr>
 <tr>
   <td style="text-align:left;"><code>uv run nox</code></td>
-  <td style="text-align:left;">Run test suite across Python 3.11–3.14 (C++ and pure-Python fallback)</td>
+  <td style="text-align:left;">Run test suite across Python 3.11–3.15 (C++ and pure-Python fallback)</td>
 </tr>
 <tr>
-  <td style="text-align:left;"><code>uv run nox -s tests-3.14</code></td>
+  <td style="text-align:left;"><code>uv run nox -s tests-3.15</code></td>
   <td style="text-align:left;">Run test suite on a specific Python version</td>
 </tr>
 <tr>
@@ -1702,8 +1702,8 @@ uv<span class="w"> </span>sync<span class="w"> </span>--extra<span class="w"> </
 </span><span id="L-621"><a href="#L-621"><span class="linenos">621</span></a><span class="sd">|:---|:---|</span>
 </span><span id="L-622"><a href="#L-622"><span class="linenos">622</span></a><span class="sd">| `uv run pytest` | Run tests in local environment |</span>
 </span><span id="L-623"><a href="#L-623"><span class="linenos">623</span></a><span class="sd">| `uv run pytest -v` | Run tests with verbose output |</span>
-</span><span id="L-624"><a href="#L-624"><span class="linenos">624</span></a><span class="sd">| `uv run nox` | Run test suite across Python 3.11–3.14 (C++ and pure-Python fallback) |</span>
-</span><span id="L-625"><a href="#L-625"><span class="linenos">625</span></a><span class="sd">| `uv run nox -s tests-3.14` | Run test suite on a specific Python version |</span>
+</span><span id="L-624"><a href="#L-624"><span class="linenos">624</span></a><span class="sd">| `uv run nox` | Run test suite across Python 3.11–3.15 (C++ and pure-Python fallback) |</span>
+</span><span id="L-625"><a href="#L-625"><span class="linenos">625</span></a><span class="sd">| `uv run nox -s tests-3.15` | Run test suite on a specific Python version |</span>
 </span><span id="L-626"><a href="#L-626"><span class="linenos">626</span></a><span class="sd">| `uv run python utils/minibench.py` | Run quick performance at a glance benchmark |</span>
 </span><span id="L-627"><a href="#L-627"><span class="linenos">627</span></a><span class="sd">| `uv run python utils/cpp_vs_python_bench.py` | Run C++ accelerated vs pure Python benchmark |</span>
 </span><span id="L-628"><a href="#L-628"><span class="linenos">628</span></a><span class="sd">| `uv run python utils/prettify.py` | Auto-format with `autoflake` and `black` (80 col) |</span>
