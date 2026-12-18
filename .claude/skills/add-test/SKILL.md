@@ -5,7 +5,7 @@ description: Add or extend a test for type_enforced. Use when asked to write a t
 
 # Adding a Test
 
-Tests use pytest, run via nox across Python 3.11–3.14. `testpaths = ["test"]`
+Tests use pytest, run via nox across Python 3.11–3.15. `testpaths = ["test"]`
 and `python_files = ["*.py"]` in `pyproject.toml`, so **every** `.py` file
 under `test/` is collected.
 

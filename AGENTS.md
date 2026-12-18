@@ -40,7 +40,7 @@ utils/
   docs.py            # Generate pdoc HTML docs — DO NOT RUN (release only)
 .github/workflows/   # GitHub Actions CI/CD workflows (e.g. build_wheels.yml)
 CMakeLists.txt       # CMake build configuration with pure Python fallback
-noxfile.py           # nox sessions: runs pytest across Python 3.11–3.14 (C++ and no-C++)
+noxfile.py           # nox sessions: runs pytest across Python 3.11–3.15 (C++ and no-C++)
 pyproject.toml       # project metadata, black + pytest config, dependencies
 setup.cfg            # version mirrored here (both must match pyproject.toml on release)
 publish.sh           # PyPI publishing script — DO NOT RUN

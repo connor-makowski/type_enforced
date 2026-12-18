@@ -7,8 +7,8 @@ description: Run the type_enforced test suite via nox (all supported Python vers
 
 | Command | What it does |
 |---|---|
-| `uv run nox` | Run tests across Python 3.11, 3.12, 3.13, 3.14 |
-| `uv run nox -s tests-3.14` | Run tests on a single Python version |
+| `uv run nox` | Run tests across Python 3.11, 3.12, 3.13, 3.14, 3.15 |
+| `uv run nox -s tests-3.15` | Run tests on a single Python version |
 | `uv run pytest` | Run tests in the local venv only |
 | `uv run pytest -v` | Run tests with verbose output |
 

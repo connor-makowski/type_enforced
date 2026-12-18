@@ -521,6 +521,11 @@ class FunctionMethodEnforcer(
         if lit_str_obj is not None and annotation is lit_str_obj:
             return {str: None}
 
+        # Handle typing.TypeForm (PEP 747, Python 3.15+)
+        type_form_obj = getattr(typing, "TypeForm", None)
+        if type_form_obj is not None and annotation is type_form_obj:
+            return {object: None}
+
         # Handle PEP 695 TypeAliasType (Python 3.12+)
         if (
             hasattr(annotation, "__value__")
@@ -559,7 +564,7 @@ class FunctionMethodEnforcer(
         if param_specs and isinstance(annotation, param_specs):
             return {object: None}
 
-        # Handle TypedDict (PEP 589)
+        # Handle TypedDict (PEP 589 / PEP 728)
         if getattr(typing, "is_typeddict", lambda x: False)(annotation):
             td_hints = get_type_hints(annotation)
             fields = {
@@ -574,13 +579,29 @@ class FunctionMethodEnforcer(
                     else ()
                 ),
             )
+            td_info = {
+                "cls": annotation,
+                "fields": fields,
+                "required": req_keys,
+            }
+            if getattr(annotation, "__closed__", False):
+                td_info["closed"] = True
+            no_extra_items = getattr(typing, "NoExtraItems", None)
+            raw_extra_items = getattr(
+                annotation, "__extra_items__", no_extra_items
+            )
+            if (
+                raw_extra_items is not None
+                and raw_extra_items is not no_extra_items
+                and getattr(raw_extra_items, "__name__", None) != "NoExtraItems"
+                and repr(raw_extra_items) != "NoExtraItems"
+            ):
+                td_info["extra_items"] = self.__get_checkable_type__(
+                    raw_extra_items
+                )
             return {
                 "__extra__": {
-                    "__typeddict__": {
-                        "cls": annotation,
-                        "fields": fields,
-                        "required": req_keys,
-                    }
+                    "__typeddict__": td_info,
                 },
                 dict: None,
             }
@@ -605,6 +626,14 @@ class FunctionMethodEnforcer(
         # Handle generic collections
         origin = getattr(annotation, "__origin__", None)
         args = getattr(annotation, "__args__", ())
+
+        # Handle TypeForm[T] (PEP 747, Python 3.15+)
+        if (
+            origin is not None
+            and type_form_obj is not None
+            and origin is type_form_obj
+        ):
+            return {object: None}
 
         # Handle TypeGuard (PEP 647) and TypeIs (PEP 742)
         type_guards = tuple(
@@ -1648,10 +1677,30 @@ class FunctionMethodEnforcer(
                 self.__exception__(
                     f"TypedDict `{td_info['cls'].__name__}` validation error for variable `{key}`: missing required key(s): {missing_str}."
                 )
+            td_closed = td_info.get("closed", False)
+            td_extra_items = td_info.get("extra_items")
             for fk, fval in obj.items():
                 if fk in fields:
                     self.__check_type__(
                         fval, fields[fk], (key, "[", repr(fk), "]")
+                    )
+                elif td_closed:
+                    if isinstance(key, tuple):
+
+                        def flatten_key(k):
+                            if isinstance(k, tuple):
+                                return "".join(flatten_key(x) for x in k)
+                            return str(k)
+
+                        flat_key = flatten_key(key)
+                    else:
+                        flat_key = key
+                    self.__exception__(
+                        f"TypedDict `{td_info['cls'].__name__}` validation error for variable `{flat_key}`: unexpected extra key {fk!r}."
+                    )
+                elif td_extra_items is not None:
+                    self.__check_type__(
+                        fval, td_extra_items, (key, "[", repr(fk), "]")
                     )
 
         # Validate constraints if any are present

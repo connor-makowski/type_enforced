@@ -1179,12 +1179,38 @@ struct TypedDictField {
 
 struct TypedDictValidatorNode : public TypeValidatorNode {
     std::vector<TypedDictField> fields;
+    bool is_closed = false;
+    bool has_extra_items = false;
+    FastTypeCheck extra_items_check;
+    PyObject* known_keys_dict = nullptr;
 
-    explicit TypedDictValidatorNode(std::vector<TypedDictField> flds)
-        : TypeValidatorNode(NodeKind::TYPED_DICT), fields(std::move(flds)) {}
+    TypedDictValidatorNode(
+        std::vector<TypedDictField> flds,
+        bool closed = false,
+        std::shared_ptr<TypeValidatorNode> extra_node = nullptr,
+        PyObject* known_keys = nullptr
+    )
+        : TypeValidatorNode(NodeKind::TYPED_DICT),
+          fields(std::move(flds)),
+          is_closed(closed),
+          has_extra_items(extra_node != nullptr),
+          known_keys_dict(known_keys) {
+        if (known_keys_dict) Py_INCREF(known_keys_dict);
+        if (extra_node) {
+            extra_items_check.init(std::move(extra_node));
+        }
+    }
+
+    TypedDictValidatorNode(const TypedDictValidatorNode&) = delete;
+    TypedDictValidatorNode& operator=(const TypedDictValidatorNode&) = delete;
+
+    ~TypedDictValidatorNode() override {
+        Py_XDECREF(known_keys_dict);
+    }
 
     bool validate(PyObject* obj) const noexcept override {
         if (!obj || !PyDict_Check(obj)) return false;
+        size_t matched = 0;
         for (const auto& f : fields) {
             PyObject* val = PyDict_GetItemWithError(obj, f.key_unicode);
             if (!val) {
@@ -1192,7 +1218,26 @@ struct TypedDictValidatorNode : public TypeValidatorNode {
                 if (f.is_required) return false;
                 continue;
             }
+            ++matched;
             if (__builtin_expect(!f.type_check.check(val), 0)) return false;
+        }
+        if (is_closed || has_extra_items) {
+            Py_ssize_t dict_size = PyDict_Size(obj);
+            if (static_cast<size_t>(dict_size) > matched) {
+                if (is_closed) return false;
+                Py_ssize_t pos = 0;
+                PyObject *k, *v;
+                while (PyDict_Next(obj, &pos, &k, &v)) {
+                    int is_known = known_keys_dict ? PyDict_Contains(known_keys_dict, k) : 0;
+                    if (is_known < 0) {
+                        PyErr_Clear();
+                        is_known = 0;
+                    }
+                    if (!is_known) {
+                        if (__builtin_expect(!extra_items_check.check(v), 0)) return false;
+                    }
+                }
+            }
         }
         return true;
     }
@@ -1399,7 +1444,22 @@ static std::shared_ptr<TypeValidatorNode> build_typeddict_node(
         }
         td_fields.emplace_back(f_key, std::move(field_node), contains != 0);
     }
-    return std::make_shared<TypedDictValidatorNode>(std::move(td_fields));
+    PyObject* closed_obj = PyDict_GetItemString(td, "closed");
+    bool is_closed = closed_obj && PyObject_IsTrue(closed_obj) == 1;
+    if (PyErr_Occurred()) PyErr_Clear();
+    PyObject* extra_items_obj = PyDict_GetItemString(td, "extra_items");
+    std::shared_ptr<TypeValidatorNode> extra_node = nullptr;
+    if (extra_items_obj && extra_items_obj != Py_None) {
+        extra_node = build_node(nb::handle(extra_items_obj), strategy, sample_val);
+        if (!extra_node) return nullptr;
+    }
+    PyObject* known_keys = extra_node ? fields_dict : nullptr;
+    return std::make_shared<TypedDictValidatorNode>(
+        std::move(td_fields),
+        is_closed,
+        std::move(extra_node),
+        known_keys
+    );
 }
 
 static std::shared_ptr<TypeValidatorNode> build_node(nb::handle spec, SampleStrategy strategy, double sample_val) {

@@ -201,6 +201,9 @@ def can_specialize_type(exp):
         return True
     if is_typeddict_type(exp):
         td_info = exp["__extra__"]["__typeddict__"]
+        extra_items = td_info.get("extra_items")
+        if extra_items is not None and not can_specialize_type(extra_items):
+            return False
         return all(can_specialize_type(fe) for fe in td_info["fields"].values())
     if not isinstance(exp, dict) or len(exp) != 1 or "__extra__" in exp:
         return False
@@ -719,6 +722,113 @@ def _generate_typeddict_check(
                 orelse=[],
             )
             inner_stmts.extend([assign_opt, cond_check])
+
+    td_closed = td_info.get("closed", False)
+    extra_items = td_info.get("extra_items")
+    if td_closed:
+        if not opt_fields:
+            inner_stmts.append(
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Call(
+                            func=ast.Name(id="len", ctx=ast.Load()),
+                            args=[var_expr],
+                            keywords=[],
+                        ),
+                        ops=[ast.NotEq()],
+                        comparators=[ast.Constant(value=len(fields))],
+                    ),
+                    body=[fail_call],
+                    orelse=[],
+                )
+            )
+        else:
+            known_name = f"{prefix}_known_keys"
+            fn_globals[known_name] = frozenset(fields.keys())
+            inner_stmts.append(
+                ast.If(
+                    test=ast.UnaryOp(
+                        op=ast.Not(),
+                        operand=ast.Call(
+                            func=ast.Attribute(
+                                value=ast.Name(id=known_name, ctx=ast.Load()),
+                                attr="issuperset",
+                                ctx=ast.Load(),
+                            ),
+                            args=[var_expr],
+                            keywords=[],
+                        ),
+                    ),
+                    body=[fail_call],
+                    orelse=[],
+                )
+            )
+    elif extra_items is not None:
+        known_name = f"{prefix}_known_keys"
+        fn_globals[known_name] = frozenset(fields.keys())
+        ek_id = f"{prefix}_ek"
+        ev_id = f"{prefix}_ev"
+        ev_expr = ast.Name(id=ev_id, ctx=ast.Load())
+        extra_fail = _make_elem_fail_call(
+            ev_expr, extra_items, ev_id, fn_globals, fail_call
+        )
+        extra_checks = generate_type_check_ast(
+            ev_expr,
+            extra_items,
+            extra_fail,
+            fn_globals,
+            ev_id,
+            sample_pct,
+            is_loop=True,
+        )
+        extra_loop = ast.For(
+            target=ast.Tuple(
+                elts=[
+                    ast.Name(id=ek_id, ctx=ast.Store()),
+                    ast.Name(id=ev_id, ctx=ast.Store()),
+                ],
+                ctx=ast.Store(),
+            ),
+            iter=ast.Call(
+                func=ast.Attribute(
+                    value=var_expr,
+                    attr="items",
+                    ctx=ast.Load(),
+                ),
+                args=[],
+                keywords=[],
+            ),
+            body=[
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Name(id=ek_id, ctx=ast.Load()),
+                        ops=[ast.NotIn()],
+                        comparators=[ast.Name(id=known_name, ctx=ast.Load())],
+                    ),
+                    body=extra_checks,
+                    orelse=[],
+                )
+            ],
+            orelse=[],
+        )
+        if not opt_fields:
+            inner_stmts.append(
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Call(
+                            func=ast.Name(id="len", ctx=ast.Load()),
+                            args=[var_expr],
+                            keywords=[],
+                        ),
+                        ops=[ast.Gt()],
+                        comparators=[ast.Constant(value=len(fields))],
+                    ),
+                    body=[extra_loop],
+                    orelse=[],
+                )
+            )
+        else:
+            inner_stmts.append(extra_loop)
 
     outer_guard.orelse = inner_stmts
     return [outer_guard]

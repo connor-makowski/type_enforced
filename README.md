@@ -620,8 +620,8 @@ uv sync --extra dev
 |:---|:---|
 | `uv run pytest` | Run tests in local environment |
 | `uv run pytest -v` | Run tests with verbose output |
-| `uv run nox` | Run test suite across Python 3.11–3.14 (C++ and pure-Python fallback) |
-| `uv run nox -s tests-3.14` | Run test suite on a specific Python version |
+| `uv run nox` | Run test suite across Python 3.11–3.15 (C++ and pure-Python fallback) |
+| `uv run nox -s tests-3.15` | Run test suite on a specific Python version |
 | `uv run python utils/minibench.py` | Run quick performance at a glance benchmark |
 | `uv run python utils/cpp_vs_python_bench.py` | Run C++ accelerated vs pure Python benchmark |
 | `uv run python utils/prettify.py` | Auto-format with `autoflake` and `black` (80 col) |

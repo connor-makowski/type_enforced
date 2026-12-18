@@ -3,7 +3,7 @@ import nox
 nox.options.default_venv_backend = "uv"
 
 
-@nox.session(python=["3.11", "3.12", "3.13", "3.14", "pypy3.11"])
+@nox.session(python=["3.11", "3.12", "3.13", "3.14", "3.15", "pypy3.11"])
 def tests(session):
     # 1. Test compiled C++ extension build (CPython only)
     if not session.python.startswith("pypy"):

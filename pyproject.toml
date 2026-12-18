@@ -33,7 +33,7 @@ include = [
 
 [project]
 name = "type_enforced"
-version = "2.13.2"
+version = "2.14.0"
 description = "A dependency free type enforcer for python type annotations"
 authors = [
     {name="Connor Makowski", email="conmak@mit.edu"}
@@ -58,11 +58,11 @@ dev = [
     "nox-uv>=0.8.0",
     "pdoc>=15.0.1",
     "twine>=6.1.0",
-    "pydantic==2.13.4",
-    "beartype==0.22.9",
-    "typeguard==4.6.0",
-    "msgspec>=0.21.1; implementation_name != 'pypy'",
-    "cattrs>=26.1.0",
+    "pydantic==2.14.4",
+    "beartype==0.23.1",
+    "typeguard==4.7.0",
+    "msgspec>=0.23.0; implementation_name != 'pypy'",
+    "cattrs>=26.2.1",
     "scikit-build-core>=1.0.3",
     "nanobind>=3.1.0",
 ]
@@ -81,7 +81,7 @@ python_files = ["*.py"]
 
 
 [tool.cibuildwheel]
-build = "cp311-* cp312-* cp313-* cp314-*"
+build = "cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*-win32 *_i686 pp*"
 test-command = "pytest {project}/test"
 test-requires = ["pytest>=9.0.3"]
