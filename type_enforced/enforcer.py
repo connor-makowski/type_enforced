@@ -746,6 +746,17 @@ class FunctionMethodEnforcer(
                 return combined_types
             return {Type[target]: None}
 
+        # Handle parameterized collections.abc / typing generics and generic classes
+        # (e.g. Iterable[T], Sequence[T], Mapping[K, V], Container[T], Collection[T],
+        # frozenset[T], deque[T], CustomGeneric[T]) by validating against the runtime origin.
+        if (
+            origin is not None
+            and isinstance(origin, type)
+            and origin is not typing.Generic
+            and origin is not type
+        ):
+            return {origin: None}
+
         self.__exception__(
             f"Unsupported type hint: {annotation}", raise_exception=True
         )
