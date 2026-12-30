@@ -823,15 +823,17 @@ class FunctionMethodEnforcer(
                 f"TypeEnforced Warning ({self.__fn__.__qualname__}): {message}"
             )
 
-    def __get__(self, obj, objtype=None, _mt=MethodType):
-        """
-        Overwrite standard __get__ method to return bound MethodType instead of wrapper function.
-        """
-        if self.__self_type__ is None and objtype is not None:
-            self.__self_type__ = objtype
-        if obj is None:
-            return self
-        return _mt(self, obj)
+    if _cpp is None:
+
+        def __get__(self, obj, objtype=None, _mt=MethodType):
+            """
+            Overwrite standard __get__ method to return bound MethodType instead of wrapper function.
+            """
+            if self.__self_type__ is None and objtype is not None:
+                self.__self_type__ = objtype
+            if obj is None:
+                return self
+            return _mt(self, obj)
 
     def __check_method_function__(self):
         """
@@ -1744,8 +1746,10 @@ def Enforcer(
     """
     A wrapper to enforce types within a function, method, or class.
 
-    Each wrapped callable is converted into a `FunctionMethodEnforcer` object.
-    When applied to a class, all methods are wrapped individually.
+    Each wrapped callable is enforced via an inlined code object or a
+    `FunctionMethodEnforcer` object (both satisfy `isinstance(fn, FunctionMethodEnforcer)`).
+    When applied to a class, all methods are wrapped individually and C-level
+    `tp_init` acceleration is installed for `__init__` when C++ is active.
 
     Requires:
 
@@ -1871,6 +1875,15 @@ def Enforcer(
                         self_type=clsFnMethod,
                     ),
                 )
+        if (
+            _cpp is not None
+            and hasattr(_cpp, "install_fast_init")
+            and "__init__" in clsFnMethod.__dict__
+            and isinstance(
+                clsFnMethod.__dict__["__init__"], FunctionMethodEnforcer
+            )
+        ):
+            _cpp.install_fast_init(clsFnMethod)
         return clsFnMethod
     else:
         raise Exception(

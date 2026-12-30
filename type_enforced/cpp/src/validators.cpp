@@ -64,6 +64,12 @@ static inline bool is_virtual_type(PyTypeObject* t) noexcept {
     return t != nullptr && Py_TYPE((PyObject*)t) != &PyType_Type;
 }
 
+static inline bool is_abc_type(PyTypeObject* t) noexcept {
+    if (!t) return false;
+    PyTypeObject* meta = Py_TYPE((PyObject*)t);
+    return meta != &PyType_Type && meta->tp_name != nullptr && strcmp(meta->tp_name, "ABCMeta") == 0;
+}
+
 [[gnu::noinline, gnu::cold]] static bool check_single_type_slow(PyObject* obj, PyTypeObject* expected) noexcept {
     if (PyObject_TypeCheck(obj, expected)) return true;
     if (__builtin_expect(Py_TYPE((PyObject*)expected) != &PyType_Type, 0)) {
@@ -238,6 +244,15 @@ static inline bool check_dict_single_all(PyObject* obj, PyTypeObject* kt, PyType
     return true;
 }
 
+static inline bool check_dict_single_first(PyObject* obj, PyTypeObject* kt, PyTypeObject* vt) noexcept {
+    if (__builtin_expect(!obj || !PyDict_Check(obj), 0)) return false;
+    if (__builtin_expect(PyDict_GET_SIZE(obj) == 0, 0)) return true;
+    Py_ssize_t pos = 0;
+    PyObject *k, *v;
+    if (!PyDict_Next(obj, &pos, &k, &v)) return true;
+    return check_single_concrete(k, kt) && check_single_concrete(v, vt);
+}
+
 static inline bool check_set_single_all(PyObject* obj, PyTypeObject* elem_type) noexcept {
     if (__builtin_expect(!obj || (!PySet_Check(obj) && !PyFrozenSet_Check(obj)), 0)) return false;
     Py_ssize_t size = PySet_GET_SIZE(obj);
@@ -251,6 +266,21 @@ static inline bool check_set_single_all(PyObject* obj, PyTypeObject* elem_type) 
         if (item && table[i].hash != -1) {
             found++;
             if (__builtin_expect(Py_TYPE(item) != elem_type, 0) && !PyObject_TypeCheck(item, elem_type)) return false;
+        }
+    }
+    return true;
+}
+
+static inline bool check_set_single_first(PyObject* obj, PyTypeObject* elem_type) noexcept {
+    if (__builtin_expect(!obj || (!PySet_Check(obj) && !PyFrozenSet_Check(obj)), 0)) return false;
+    if (__builtin_expect(PySet_GET_SIZE(obj) == 0, 0)) return true;
+    PySetObject* so = (PySetObject*)obj;
+    setentry* table = so->table;
+    Py_ssize_t mask = so->mask;
+    for (Py_ssize_t i = 0; i <= mask; ++i) {
+        PyObject* item = table[i].key;
+        if (item && table[i].hash != -1) {
+            return check_single_concrete(item, elem_type);
         }
     }
     return true;
@@ -276,7 +306,9 @@ enum class ParamCheckKind : uint8_t {
     LIST_UNION2_FIRST = 16,
     LIST_UNION2_LAST = 17,
     VAR_TUPLE_UNION2_FIRST = 18,
-    VAR_TUPLE_UNION2_LAST = 19
+    VAR_TUPLE_UNION2_LAST = 19,
+    DICT_SINGLE_FIRST = 20,
+    SET_SINGLE_FIRST = 21
 };
 
 static inline bool validate_param(
@@ -324,8 +356,12 @@ static inline bool validate_param(
             return check_fixed_tuple3(obj, t0, t1, t2);
         case ParamCheckKind::DICT_SINGLE_ALL:
             return check_dict_single_all(obj, t0, t1);
+        case ParamCheckKind::DICT_SINGLE_FIRST:
+            return check_dict_single_first(obj, t0, t1);
         case ParamCheckKind::SET_SINGLE_ALL:
             return check_set_single_all(obj, t0);
+        case ParamCheckKind::SET_SINGLE_FIRST:
+            return check_set_single_first(obj, t0);
         case ParamCheckKind::NODE:
             return node != nullptr ? node->validate(obj) : true;
         default:
@@ -463,6 +499,10 @@ template <bool IsList>
 struct SequenceValidatorNode : public TypeValidatorNode {
     FastTypeCheck elem_check;
     PyTypeObject* elem_single_type = nullptr;
+    ParamCheckKind elem_fast_kind = ParamCheckKind::NODE;
+    PyTypeObject* elem_fast_t0 = nullptr;
+    PyTypeObject* elem_fast_t1 = nullptr;
+    PyTypeObject* elem_fast_t2 = nullptr;
     SampleStrategy strategy;
     bool elem_can_exec_py = false;
     double sample_pct_val;
@@ -473,6 +513,21 @@ struct SequenceValidatorNode : public TypeValidatorNode {
         elem_check.init(std::move(el));
         elem_single_type = elem_check.single_type;
         elem_can_exec_py = elem_check.can_execute_python();
+    }
+
+    void set_elem_fast(ParamCheckKind kind, PyTypeObject* t0, PyTypeObject* t1, PyTypeObject* t2) noexcept {
+        elem_fast_kind = kind;
+        elem_fast_t0 = t0;
+        elem_fast_t1 = t1;
+        elem_fast_t2 = t2;
+        if (kind == ParamCheckKind::FIXED_TUPLE2 ||
+            kind == ParamCheckKind::FIXED_TUPLE3 ||
+            kind == ParamCheckKind::DICT_SINGLE_ALL ||
+            kind == ParamCheckKind::DICT_SINGLE_FIRST ||
+            kind == ParamCheckKind::LIST_SINGLE_ALL ||
+            kind == ParamCheckKind::SET_SINGLE_ALL) {
+            elem_can_exec_py = false;
+        }
     }
 
     inline bool check_elem(PyObject* item) const noexcept {
@@ -486,6 +541,49 @@ struct SequenceValidatorNode : public TypeValidatorNode {
     inline bool check_elem_fast(PyObject* item) const noexcept {
         if (elem_single_type) return check_single_elem(item);
         return check_elem(item);
+    }
+
+    [[gnu::noinline]] bool validate_all_nested(PyObject* const* items, Py_ssize_t size) const noexcept {
+        if (elem_fast_kind == ParamCheckKind::FIXED_TUPLE3) {
+            PyTypeObject* t0 = elem_fast_t0;
+            PyTypeObject* t1 = elem_fast_t1;
+            PyTypeObject* t2 = elem_fast_t2;
+            for (Py_ssize_t i = 0; i < size; ++i) {
+                if (__builtin_expect(!check_fixed_tuple3(items[i], t0, t1, t2), 0)) return false;
+            }
+            return true;
+        }
+        if (elem_fast_kind == ParamCheckKind::FIXED_TUPLE2) {
+            PyTypeObject* t0 = elem_fast_t0;
+            PyTypeObject* t1 = elem_fast_t1;
+            for (Py_ssize_t i = 0; i < size; ++i) {
+                if (__builtin_expect(!check_fixed_tuple2(items[i], t0, t1), 0)) return false;
+            }
+            return true;
+        }
+        if (elem_fast_kind == ParamCheckKind::DICT_SINGLE_ALL) {
+            PyTypeObject* kt = elem_fast_t0;
+            PyTypeObject* vt = elem_fast_t1;
+            for (Py_ssize_t i = 0; i < size; ++i) {
+                if (__builtin_expect(!check_dict_single_all(items[i], kt, vt), 0)) return false;
+            }
+            return true;
+        }
+        if (elem_fast_kind == ParamCheckKind::LIST_SINGLE_ALL) {
+            PyTypeObject* et = elem_fast_t0;
+            for (Py_ssize_t i = 0; i < size; ++i) {
+                if (__builtin_expect(!check_list_single_all(items[i], et), 0)) return false;
+            }
+            return true;
+        }
+        if (elem_check.raw_validator) {
+            TypeValidatorNode* v = elem_check.raw_validator;
+            for (Py_ssize_t i = 0; i < size; ++i) {
+                if (__builtin_expect(!v->validate(items[i]), 0)) return false;
+            }
+            return true;
+        }
+        return true;
     }
 
     inline bool validate_all(PyObject* const* items, Py_ssize_t size) const noexcept {
@@ -519,14 +617,7 @@ struct SequenceValidatorNode : public TypeValidatorNode {
                 return check_items_union2_all(items, size, elem_check.union_t0, elem_check.union_t1);
             }
         }
-        if (elem_check.raw_validator) {
-            TypeValidatorNode* v = elem_check.raw_validator;
-            for (Py_ssize_t i = 0; i < size; ++i) {
-                if (__builtin_expect(!v->validate(items[i]), 0)) return false;
-            }
-            return true;
-        }
-        return true;
+        return validate_all_nested(items, size);
     }
 
     inline bool validate_items(PyObject* const* items, Py_ssize_t size) const noexcept {
@@ -578,7 +669,7 @@ struct SequenceValidatorNode : public TypeValidatorNode {
         }
     }
 
-    inline bool validate_list_safe(PyObject* obj) const noexcept {
+    [[gnu::noinline, gnu::cold]] bool validate_list_safe(PyObject* obj) const noexcept {
         TypeValidatorNode* v = elem_check.raw_validator;
         switch (strategy) {
             case SampleStrategy::FIRST: {
@@ -1333,6 +1424,15 @@ static inline bool is_plain_type(PyObject* obj) {
 }
 
 static std::shared_ptr<TypeValidatorNode> build_node(nb::handle spec, SampleStrategy strategy, double sample_val);
+static void classify_param_node(
+    const std::shared_ptr<TypeValidatorNode>& node,
+    SampleStrategy strategy,
+    ParamCheckKind& out_kind,
+    PyTypeObject*& out_t0,
+    PyTypeObject*& out_t1,
+    PyTypeObject*& out_t2,
+    TypeValidatorNode*& out_node
+) noexcept;
 
 static std::shared_ptr<TypeValidatorNode> build_single_mapping(PyObject* key, PyObject* value, SampleStrategy strategy, double sample_val) {
     if (value == Py_None) {
@@ -1365,7 +1465,12 @@ static std::shared_ptr<TypeValidatorNode> build_single_mapping(PyObject* key, Py
     if (key == (PyObject*)&PyList_Type) {
         return build_variants(value, [&](PyObject* item) -> std::shared_ptr<TypeValidatorNode> {
             auto elem = build_node(nb::handle(item), strategy, sample_val);
-            return elem ? std::make_shared<ListValidatorNode>(std::move(elem), strategy, sample_val) : nullptr;
+            if (!elem) return nullptr;
+            auto node = std::make_shared<ListValidatorNode>(elem, strategy, sample_val);
+            ParamCheckKind ek; PyTypeObject *et0, *et1, *et2; TypeValidatorNode* en;
+            classify_param_node(elem, strategy, ek, et0, et1, et2, en);
+            node->set_elem_fast(ek, et0, et1, et2);
+            return node;
         });
     }
     if (key == (PyObject*)&PySet_Type) {
@@ -1783,11 +1888,19 @@ static void classify_param_node(
 
     if (node->kind == NodeKind::DICT) {
         auto* dn = static_cast<DictValidatorNode*>(node.get());
-        if (!dn->can_execute_python() && strategy == SampleStrategy::ALL && dn->key_single_type && dn->val_single_type) {
-            out_kind = ParamCheckKind::DICT_SINGLE_ALL;
-            out_t0 = dn->key_single_type;
-            out_t1 = dn->val_single_type;
-            return;
+        if (!dn->can_execute_python() && dn->key_single_type && dn->val_single_type) {
+            if (strategy == SampleStrategy::ALL) {
+                out_kind = ParamCheckKind::DICT_SINGLE_ALL;
+                out_t0 = dn->key_single_type;
+                out_t1 = dn->val_single_type;
+                return;
+            }
+            if (strategy == SampleStrategy::FIRST || strategy == SampleStrategy::LAST || strategy == SampleStrategy::RANDOM_ONE) {
+                out_kind = ParamCheckKind::DICT_SINGLE_FIRST;
+                out_t0 = dn->key_single_type;
+                out_t1 = dn->val_single_type;
+                return;
+            }
         }
         out_kind = ParamCheckKind::NODE;
         return;
@@ -1795,10 +1908,17 @@ static void classify_param_node(
 
     if (node->kind == NodeKind::SET) {
         auto* sn = static_cast<SetValidatorNode*>(node.get());
-        if (!sn->elem_can_exec_py && strategy == SampleStrategy::ALL && sn->elem_single_type) {
-            out_kind = ParamCheckKind::SET_SINGLE_ALL;
-            out_t0 = sn->elem_single_type;
-            return;
+        if (!sn->elem_can_exec_py && sn->elem_single_type) {
+            if (strategy == SampleStrategy::ALL) {
+                out_kind = ParamCheckKind::SET_SINGLE_ALL;
+                out_t0 = sn->elem_single_type;
+                return;
+            }
+            if (strategy == SampleStrategy::FIRST || strategy == SampleStrategy::LAST || strategy == SampleStrategy::RANDOM_ONE) {
+                out_kind = ParamCheckKind::SET_SINGLE_FIRST;
+                out_t0 = sn->elem_single_type;
+                return;
+            }
         }
         out_kind = ParamCheckKind::NODE;
         return;
@@ -1974,6 +2094,8 @@ struct PyFastCallObject {
     bool has_varargs;
     bool has_varkw;
     bool all_pos_single_types;
+    bool all_pos_typed;
+    uint8_t pos_abc_cache_mask;
     uint32_t num_pos;
     ParamCheckKind pos_kinds[8];
     PyTypeObject* ret_single_type;
@@ -2156,7 +2278,14 @@ static PyObject* fast_call_general_vectorcall(PyObject* self, PyObject* const* a
     if (__builtin_expect(!res, 0)) return nullptr;
 
     if (fc->ret_kind != RetCheckKind::NO_CHECK) {
-        if (__builtin_expect(!handle_return_check(fc, self, res, args, fn_nargs), 0)) {
+        if (__builtin_expect(fc->ret_kind == RetCheckKind::NONE_RETURN, 1)) {
+            if (__builtin_expect(res != Py_None, 0)) {
+                if (!handle_return_error(fc, self, res)) {
+                    Py_DECREF(res);
+                    return nullptr;
+                }
+            }
+        } else if (__builtin_expect(!handle_return_check(fc, self, res, args, fn_nargs), 0)) {
             Py_DECREF(res);
             return nullptr;
         }
@@ -2181,7 +2310,9 @@ enum class ArgPattern : uint8_t {
     POS1_LIST_UNION2_FIRST = 13,
     POS1_LIST_UNION2_LAST = 14,
     POS1_VAR_TUPLE_UNION2_FIRST = 15,
-    POS1_VAR_TUPLE_UNION2_LAST = 16
+    POS1_VAR_TUPLE_UNION2_LAST = 16,
+    POS1_DICT_SINGLE_FIRST = 17,
+    POS1_SET_SINGLE_FIRST = 18
 };
 
 enum class RetPattern : uint8_t {
@@ -2193,6 +2324,67 @@ enum class RetPattern : uint8_t {
     GENERAL = 5
 };
 
+template <RetPattern RET_PAT>
+static PyObject* fast_call_single_types_vectorcall(PyObject* self, PyObject* const* args, size_t nargsf, PyObject* kwnames) {
+    if (__builtin_expect(kwnames == nullptr, 1)) {
+        PyFastCallObject* fc = (PyFastCallObject*)self;
+        size_t fn_nargs = PyVectorcall_NARGS(nargsf);
+        size_t num_pos = fc->num_pos;
+        size_t check_n = (fn_nargs < num_pos) ? fn_nargs : num_pos;
+        PyTypeObject* const* types = fc->pos_single_types.data();
+        if (__builtin_expect(fc->all_pos_typed, 1)) {
+            for (size_t i = 0; i < check_n; ++i) {
+                PyObject* a = args[i];
+                PyTypeObject* exp_t = types[i];
+                if (__builtin_expect(Py_TYPE(a) != exp_t, 0) && !check_single_type_slow(a, exp_t)) {
+                    PyObject* self_enforcer = fc->self_enforcer ? fc->self_enforcer : self;
+                    if (!handle_type_error(fc->check_fn, self_enforcer, a, fc->pos_params[i].exp, fc->pos_params[i].name_str)) return nullptr;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < check_n; ++i) {
+                PyTypeObject* exp_t = types[i];
+                if (exp_t) {
+                    PyObject* a = args[i];
+                    if (__builtin_expect(Py_TYPE(a) != exp_t, 0) && !check_single_type_slow(a, exp_t)) {
+                        PyObject* self_enforcer = fc->self_enforcer ? fc->self_enforcer : self;
+                        if (!handle_type_error(fc->check_fn, self_enforcer, a, fc->pos_params[i].exp, fc->pos_params[i].name_str)) return nullptr;
+                    }
+                }
+            }
+        }
+        PyObject* res = call_target(fc, args, nargsf, nullptr);
+        if (__builtin_expect(!res, 0)) return nullptr;
+        if constexpr (RET_PAT == RetPattern::NO_CHECK) {
+            return res;
+        } else if constexpr (RET_PAT == RetPattern::NONE) {
+            if (__builtin_expect(res != Py_None, 0)) {
+                if (!handle_return_error(fc, self, res)) {
+                    Py_DECREF(res);
+                    return nullptr;
+                }
+            }
+            return res;
+        } else if constexpr (RET_PAT == RetPattern::SINGLE_TYPE) {
+            PyTypeObject* rt = fc->ret_single_type;
+            if (__builtin_expect(Py_TYPE(res) != rt, 0) && !check_single_type_slow(res, rt)) {
+                if (!handle_return_error(fc, self, res)) {
+                    Py_DECREF(res);
+                    return nullptr;
+                }
+            }
+            return res;
+        } else {
+            if (__builtin_expect(!handle_return_check(fc, self, res, args, fn_nargs), 0)) {
+                Py_DECREF(res);
+                return nullptr;
+            }
+            return res;
+        }
+    }
+    return fast_call_general_vectorcall(self, args, nargsf, kwnames);
+}
+
 template <size_t N_POS, ArgPattern ARG_PAT, RetPattern RET_PAT>
 static PyObject* fast_vectorcall(PyObject* self, PyObject* const* args, size_t nargsf, PyObject* kwnames) {
     if (__builtin_expect(kwnames == nullptr && PyVectorcall_NARGS(nargsf) == N_POS, 1)) {
@@ -2203,69 +2395,101 @@ static PyObject* fast_vectorcall(PyObject* self, PyObject* const* args, size_t n
                 PyTypeObject* exp_t = fc->pos_types[i];
                 if (exp_t) {
                     PyObject* a = args[i];
-                    if (__builtin_expect(Py_TYPE(a) != exp_t, 0) && !check_single_type_slow(a, exp_t)) {
-                        PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                        if (!handle_type_error(fc->check_fn, enforcer, a, fc->pos_params[i].exp, fc->pos_params[i].name_str)) return nullptr;
+                    PyTypeObject* actual_t = Py_TYPE(a);
+                    if (__builtin_expect(actual_t != exp_t, 0)) {
+                        if (actual_t != fc->pos_types_extra[i]) {
+                            if (!check_single_type_slow(a, exp_t)) {
+                                PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
+                                if (!handle_type_error(fc->check_fn, enforcer, a, fc->pos_params[i].exp, fc->pos_params[i].name_str)) return nullptr;
+                            } else if (fc->pos_types_extra[i] == nullptr && is_abc_type(exp_t)) {
+                                Py_INCREF(actual_t);
+                                fc->pos_types_extra[i] = actual_t;
+                                fc->pos_abc_cache_mask |= static_cast<uint8_t>(1u << i);
+                            }
+                        }
                     }
                 }
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_UNION2) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_union2(a0, fc->pos_types[0], fc->pos_types_extra[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_union2(a0, fc->pos_types[IDX], fc->pos_types_extra[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_LIST_SINGLE_ALL) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_list_single_all(a0, fc->pos_types[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_list_single_all(a0, fc->pos_types[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_LIST_SINGLE_FIRST || ARG_PAT == ArgPattern::POS1_LIST_SINGLE_LAST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_SINGLE_FIRST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_SINGLE_LAST) {
-            PyObject* a0 = args[0];
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
             constexpr bool is_list = ARG_PAT == ArgPattern::POS1_LIST_SINGLE_FIRST || ARG_PAT == ArgPattern::POS1_LIST_SINGLE_LAST;
             constexpr bool is_last = ARG_PAT == ArgPattern::POS1_LIST_SINGLE_LAST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_SINGLE_LAST;
-            if (__builtin_expect(!check_sequence_single_sample<is_list, is_last>(a0, fc->pos_types[0]), 0)) {
+            if (__builtin_expect(!check_sequence_single_sample<is_list, is_last>(a0, fc->pos_types[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_LIST_UNION2_FIRST || ARG_PAT == ArgPattern::POS1_LIST_UNION2_LAST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_UNION2_FIRST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_UNION2_LAST) {
-            PyObject* a0 = args[0];
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
             constexpr bool is_list = ARG_PAT == ArgPattern::POS1_LIST_UNION2_FIRST || ARG_PAT == ArgPattern::POS1_LIST_UNION2_LAST;
             constexpr bool is_last = ARG_PAT == ArgPattern::POS1_LIST_UNION2_LAST || ARG_PAT == ArgPattern::POS1_VAR_TUPLE_UNION2_LAST;
-            if (__builtin_expect(!check_sequence_single_sample<is_list, is_last, true>(a0, fc->pos_types[0], fc->pos_types_extra[0]), 0)) {
+            if (__builtin_expect(!check_sequence_single_sample<is_list, is_last, true>(a0, fc->pos_types[IDX], fc->pos_types_extra[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_DICT_SINGLE_ALL) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_dict_single_all(a0, fc->pos_types[0], fc->pos_types_extra[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_dict_single_all(a0, fc->pos_types[IDX], fc->pos_types_extra[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
+            }
+        } else if constexpr (ARG_PAT == ArgPattern::POS1_DICT_SINGLE_FIRST) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_dict_single_first(a0, fc->pos_types[IDX], fc->pos_types_extra[IDX]), 0)) {
+                PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_SET_SINGLE_ALL) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_set_single_all(a0, fc->pos_types[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_set_single_all(a0, fc->pos_types[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
+            }
+        } else if constexpr (ARG_PAT == ArgPattern::POS1_SET_SINGLE_FIRST) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_set_single_first(a0, fc->pos_types[IDX]), 0)) {
+                PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_VAR_TUPLE_SINGLE_ALL) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_tuple_single_all(a0, fc->pos_types[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_tuple_single_all(a0, fc->pos_types[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_FIXED_TUPLE2) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!check_fixed_tuple2(a0, fc->pos_types[0], fc->pos_types_extra[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!check_fixed_tuple2(a0, fc->pos_types[IDX], fc->pos_types_extra[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::POS1_FAST) {
-            PyObject* a0 = args[0];
-            if (__builtin_expect(!validate_param(a0, fc->pos_kinds[0], fc->pos_types[0], fc->pos_types_extra[0], fc->pos_types_extra2[0], fc->pos_nodes[0]), 0)) {
+            constexpr size_t IDX = (N_POS == 2) ? 1 : 0;
+            PyObject* a0 = args[IDX];
+            if (__builtin_expect(!validate_param(a0, fc->pos_kinds[IDX], fc->pos_types[IDX], fc->pos_types_extra[IDX], fc->pos_types_extra2[IDX], fc->pos_nodes[IDX]), 0)) {
                 PyObject* enforcer = fc->self_enforcer ? fc->self_enforcer : self;
-                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[0].exp, fc->pos_params[0].name_str)) return nullptr;
+                if (!handle_type_error(fc->check_fn, enforcer, a0, fc->pos_params[IDX].exp, fc->pos_params[IDX].name_str)) return nullptr;
             }
         } else if constexpr (ARG_PAT == ArgPattern::FAST_PARAMS) {
             for (size_t i = 0; i < N_POS; ++i) {
@@ -2411,6 +2635,9 @@ static void fast_call_dealloc(PyObject* self) {
     Py_XDECREF(fc->ret_str);
 
     for (size_t i = 0; i < 8; ++i) {
+        if (fc->pos_abc_cache_mask & (1u << i)) {
+            Py_XDECREF(fc->pos_types_extra[i]);
+        }
         fc->pos_checks[i].~FastTypeCheck();
     }
     fc->pos_params.~vector();
@@ -2422,6 +2649,14 @@ static void fast_call_dealloc(PyObject* self) {
     fc->ret_check.~FastTypeCheck();
 
     Py_TYPE(self)->tp_free(self);
+}
+
+static PyObject* fast_call_descr_get(PyObject* self, PyObject* obj, PyObject* /*type*/) {
+    if (obj == nullptr) {
+        Py_INCREF(self);
+        return self;
+    }
+    return PyMethod_New(self, obj);
 }
 
 static PyObject* fast_call_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
@@ -2441,6 +2676,8 @@ static PyObject* fast_call_new(PyTypeObject* type, PyObject* args, PyObject* kwa
         self->ret_union_t2 = nullptr;
         self->num_pos = 0;
         self->all_pos_single_types = true;
+        self->all_pos_typed = true;
+        self->pos_abc_cache_mask = 0;
         for (size_t i = 0; i < 8; ++i) {
             self->pos_kinds[i] = ParamCheckKind::PASS;
             self->pos_types[i] = nullptr;
@@ -2465,6 +2702,7 @@ static PyObject* fast_call_new(PyTypeObject* type, PyObject* args, PyObject* kwa
 static PyType_Slot fast_call_slots[] = {
     {Py_tp_new, (void*)fast_call_new},
     {Py_tp_call, (void*)fast_call_tp_call},
+    {Py_tp_descr_get, (void*)fast_call_descr_get},
     {Py_tp_dealloc, (void*)fast_call_dealloc},
     {0, nullptr}
 };
@@ -2556,6 +2794,9 @@ static bool setup_fast_call_internal(
     obj->num_pos = 0;
     obj->all_pos_single_types = true;
     for (size_t i = 0; i < 8; ++i) {
+        if (obj->pos_abc_cache_mask & (1u << i)) {
+            Py_XDECREF(obj->pos_types_extra[i]);
+        }
         obj->pos_kinds[i] = ParamCheckKind::PASS;
         obj->pos_types[i] = nullptr;
         obj->pos_types_extra[i] = nullptr;
@@ -2563,6 +2804,7 @@ static bool setup_fast_call_internal(
         obj->pos_nodes[i] = nullptr;
         obj->pos_checks[i] = FastTypeCheck();
     }
+    obj->pos_abc_cache_mask = 0;
     obj->ret_kind = RetCheckKind::NO_CHECK;
     obj->ret_single_type = nullptr;
     obj->ret_union_t0 = nullptr;
@@ -2691,75 +2933,118 @@ static bool setup_fast_call_internal(
     }
 
     bool all_single_types = true;
+    bool all_pos_typed = true;
     obj->pos_single_types.reserve(obj->num_pos);
     for (size_t i = 0; i < obj->num_pos; ++i) {
         const auto& tc = obj->pos_params[i].type_check;
         if (!tc.has_check()) {
             obj->pos_single_types.push_back(nullptr);
+            all_pos_typed = false;
         } else if (tc.single_type != nullptr) {
             obj->pos_single_types.push_back(tc.single_type);
         } else {
             all_single_types = false;
+            all_pos_typed = false;
             obj->pos_single_types.clear();
             break;
         }
     }
     obj->all_pos_single_types = all_single_types;
+    obj->all_pos_typed = all_pos_typed;
+
+    auto select_pos1 = [&](ParamCheckKind kind) -> vectorcallfunc {
+        switch (kind) {
+            case ParamCheckKind::UNION2:
+                return select_vectorcall<1, ArgPattern::POS1_UNION2>(ret_pat);
+            case ParamCheckKind::LIST_SINGLE_ALL:
+                return select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_ALL>(ret_pat);
+            case ParamCheckKind::LIST_SINGLE_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_FIRST>(ret_pat);
+            case ParamCheckKind::LIST_SINGLE_LAST:
+                return select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_LAST>(ret_pat);
+            case ParamCheckKind::LIST_UNION2_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_LIST_UNION2_FIRST>(ret_pat);
+            case ParamCheckKind::LIST_UNION2_LAST:
+                return select_vectorcall<1, ArgPattern::POS1_LIST_UNION2_LAST>(ret_pat);
+            case ParamCheckKind::VAR_TUPLE_SINGLE_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_FIRST>(ret_pat);
+            case ParamCheckKind::VAR_TUPLE_SINGLE_LAST:
+                return select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_LAST>(ret_pat);
+            case ParamCheckKind::VAR_TUPLE_UNION2_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_UNION2_FIRST>(ret_pat);
+            case ParamCheckKind::VAR_TUPLE_UNION2_LAST:
+                return select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_UNION2_LAST>(ret_pat);
+            case ParamCheckKind::DICT_SINGLE_ALL:
+                return select_vectorcall<1, ArgPattern::POS1_DICT_SINGLE_ALL>(ret_pat);
+            case ParamCheckKind::DICT_SINGLE_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_DICT_SINGLE_FIRST>(ret_pat);
+            case ParamCheckKind::SET_SINGLE_ALL:
+                return select_vectorcall<1, ArgPattern::POS1_SET_SINGLE_ALL>(ret_pat);
+            case ParamCheckKind::SET_SINGLE_FIRST:
+                return select_vectorcall<1, ArgPattern::POS1_SET_SINGLE_FIRST>(ret_pat);
+            case ParamCheckKind::VAR_TUPLE_SINGLE_ALL:
+                return select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_ALL>(ret_pat);
+            case ParamCheckKind::FIXED_TUPLE2:
+                return select_vectorcall<1, ArgPattern::POS1_FIXED_TUPLE2>(ret_pat);
+            default:
+                return select_vectorcall<1, ArgPattern::POS1_FAST>(ret_pat);
+        }
+    };
+
+    auto select_method_pos1 = [&](ParamCheckKind kind) -> vectorcallfunc {
+        auto dispatch = [&]<RetPattern R>() -> vectorcallfunc {
+            switch (kind) {
+                case ParamCheckKind::DICT_SINGLE_ALL:
+                    return fast_vectorcall<2, ArgPattern::POS1_DICT_SINGLE_ALL, R>;
+                case ParamCheckKind::DICT_SINGLE_FIRST:
+                    return fast_vectorcall<2, ArgPattern::POS1_DICT_SINGLE_FIRST, R>;
+                case ParamCheckKind::LIST_SINGLE_ALL:
+                    return fast_vectorcall<2, ArgPattern::POS1_LIST_SINGLE_ALL, R>;
+                case ParamCheckKind::LIST_SINGLE_FIRST:
+                    return fast_vectorcall<2, ArgPattern::POS1_LIST_SINGLE_FIRST, R>;
+                case ParamCheckKind::SET_SINGLE_ALL:
+                    return fast_vectorcall<2, ArgPattern::POS1_SET_SINGLE_ALL, R>;
+                case ParamCheckKind::SET_SINGLE_FIRST:
+                    return fast_vectorcall<2, ArgPattern::POS1_SET_SINGLE_FIRST, R>;
+                default:
+                    return nullptr;
+            }
+        };
+        if (ret_pat == RetPattern::NO_CHECK) return dispatch.template operator()<RetPattern::NO_CHECK>();
+        if (ret_pat == RetPattern::NONE) return dispatch.template operator()<RetPattern::NONE>();
+        return nullptr;
+    };
 
     obj->vectorcall = fast_call_general_vectorcall;
-    if (!has_varargs && !has_varkw && obj->kwonly_params.empty() && obj->num_pos <= 8) {
+    if (obj->num_pos <= 8) {
         if (all_single_types) {
             obj->vectorcall = select_vectorcall_n<ArgPattern::SINGLE_TYPES>(obj->num_pos, ret_pat);
         } else if (obj->num_pos == 1) {
-            switch (obj->pos_kinds[0]) {
-                case ParamCheckKind::UNION2:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_UNION2>(ret_pat);
-                    break;
-                case ParamCheckKind::LIST_SINGLE_ALL:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_ALL>(ret_pat);
-                    break;
-                case ParamCheckKind::LIST_SINGLE_FIRST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_FIRST>(ret_pat);
-                    break;
-                case ParamCheckKind::LIST_SINGLE_LAST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_LIST_SINGLE_LAST>(ret_pat);
-                    break;
-                case ParamCheckKind::LIST_UNION2_FIRST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_LIST_UNION2_FIRST>(ret_pat);
-                    break;
-                case ParamCheckKind::LIST_UNION2_LAST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_LIST_UNION2_LAST>(ret_pat);
-                    break;
-                case ParamCheckKind::VAR_TUPLE_SINGLE_FIRST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_FIRST>(ret_pat);
-                    break;
-                case ParamCheckKind::VAR_TUPLE_SINGLE_LAST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_LAST>(ret_pat);
-                    break;
-                case ParamCheckKind::VAR_TUPLE_UNION2_FIRST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_UNION2_FIRST>(ret_pat);
-                    break;
-                case ParamCheckKind::VAR_TUPLE_UNION2_LAST:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_UNION2_LAST>(ret_pat);
-                    break;
-                case ParamCheckKind::DICT_SINGLE_ALL:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_DICT_SINGLE_ALL>(ret_pat);
-                    break;
-                case ParamCheckKind::SET_SINGLE_ALL:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_SET_SINGLE_ALL>(ret_pat);
-                    break;
-                case ParamCheckKind::VAR_TUPLE_SINGLE_ALL:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_VAR_TUPLE_SINGLE_ALL>(ret_pat);
-                    break;
-                case ParamCheckKind::FIXED_TUPLE2:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_FIXED_TUPLE2>(ret_pat);
-                    break;
-                default:
-                    obj->vectorcall = select_vectorcall<1, ArgPattern::POS1_FAST>(ret_pat);
-                    break;
-            }
+            obj->vectorcall = select_pos1(obj->pos_kinds[0]);
+        } else if (obj->num_pos == 2 && obj->pos_kinds[0] == ParamCheckKind::PASS) {
+            vectorcallfunc mf = select_method_pos1(obj->pos_kinds[1]);
+            obj->vectorcall = mf ? mf : select_vectorcall_n<ArgPattern::FAST_PARAMS>(2, ret_pat);
         } else {
             obj->vectorcall = select_vectorcall_n<ArgPattern::FAST_PARAMS>(obj->num_pos, ret_pat);
+        }
+    } else if (
+        all_single_types &&
+        (!has_varargs || !obj->varargs_info.type_check.has_check()) &&
+        (!has_varkw || !obj->varkw_info.type_check.has_check())
+    ) {
+        switch (ret_pat) {
+            case RetPattern::NO_CHECK:
+                obj->vectorcall = fast_call_single_types_vectorcall<RetPattern::NO_CHECK>;
+                break;
+            case RetPattern::NONE:
+                obj->vectorcall = fast_call_single_types_vectorcall<RetPattern::NONE>;
+                break;
+            case RetPattern::SINGLE_TYPE:
+                obj->vectorcall = fast_call_single_types_vectorcall<RetPattern::SINGLE_TYPE>;
+                break;
+            default:
+                obj->vectorcall = fast_call_single_types_vectorcall<RetPattern::GENERAL>;
+                break;
         }
     }
 
@@ -2844,6 +3129,73 @@ nb::object create_fast_call(
     }
 
     return nb::steal(reinterpret_cast<PyObject*>(obj));
+}
+
+static PyObject* s_init_str = nullptr;
+static std::unordered_map<PyTypeObject*, initproc> s_orig_tp_init;
+
+static int fast_tp_init(PyObject* self, PyObject* args, PyObject* kwargs) {
+    PyTypeObject* tp = Py_TYPE(self);
+    if (__builtin_expect(kwargs == nullptr && tp->tp_dict != nullptr && s_init_str != nullptr, 1)) {
+        PyObject* init_obj = PyDict_GetItem(tp->tp_dict, s_init_str);
+        if (__builtin_expect(init_obj != nullptr && PyObject_TypeCheck(init_obj, PyFastCall_Type), 1)) {
+            PyFastCallObject* fc = (PyFastCallObject*)init_obj;
+            if (__builtin_expect(fc->fn != nullptr, 1)) {
+                Py_ssize_t nargs = PyTuple_GET_SIZE(args);
+                if (__builtin_expect(nargs <= 8, 1)) {
+                    PyObject* stack[9];
+                    stack[0] = self;
+                    for (Py_ssize_t i = 0; i < nargs; ++i) {
+                        stack[i + 1] = PyTuple_GET_ITEM(args, i);
+                    }
+                    PyObject* res = fc->vectorcall((PyObject*)fc, stack, static_cast<size_t>(nargs + 1), nullptr);
+                    if (__builtin_expect(!res, 0)) return -1;
+                    if (__builtin_expect(res != Py_None, 0)) {
+                        const char* tname = Py_TYPE(res)->tp_name;
+                        Py_DECREF(res);
+                        PyErr_Format(PyExc_TypeError, "__init__() should return None, not '%.200s'", tname);
+                        return -1;
+                    }
+                    Py_DECREF(res);
+                    return 0;
+                }
+            }
+        }
+    }
+    initproc orig = nullptr;
+    PyTypeObject* cur = tp;
+    while (cur != nullptr) {
+        auto it = s_orig_tp_init.find(cur);
+        if (it != s_orig_tp_init.end()) {
+            orig = it->second;
+            break;
+        }
+        cur = cur->tp_base;
+    }
+    if (orig) {
+        return orig(self, args, kwargs);
+    }
+    return PyBaseObject_Type.tp_init(self, args, kwargs);
+}
+
+bool install_fast_init(nb::handle cls) {
+    if (!PyFastCall_Type || !PyType_Check(cls.ptr())) return false;
+    PyTypeObject* cls_type = (PyTypeObject*)cls.ptr();
+    if (!PyType_HasFeature(cls_type, Py_TPFLAGS_HEAPTYPE)) return false;
+    if (cls_type->tp_init == fast_tp_init) return true;
+    if (!s_init_str) {
+        s_init_str = PyUnicode_InternFromString("__init__");
+        if (!s_init_str) {
+            PyErr_Clear();
+            return false;
+        }
+    }
+    if (cls_type->tp_init != nullptr) {
+        s_orig_tp_init[cls_type] = cls_type->tp_init;
+    }
+    cls_type->tp_init = fast_tp_init;
+    PyType_Modified(cls_type);
+    return true;
 }
 
 } // namespace type_enforced

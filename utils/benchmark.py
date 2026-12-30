@@ -405,6 +405,9 @@ try:
     }
 
     # --- Multi-parameter benchmark functions
+    def f_3(a0: int, a1: int, a2: int) -> None:
+        pass
+
     def f_3_args(a0: int, a1: int, a2: int, *args) -> None:
         pass
 
@@ -412,6 +415,20 @@ try:
         pass
 
     def f_3_args_kwargs(a0: int, a1: int, a2: int, *args, **kwargs) -> None:
+        pass
+
+    def f_10(
+        a0: int,
+        a1: int,
+        a2: int,
+        a3: int,
+        a4: int,
+        a5: int,
+        a6: int,
+        a7: int,
+        a8: int,
+        a9: int,
+    ) -> None:
         pass
 
     def f_10_args(
@@ -467,8 +484,6 @@ try:
         exec(code, globals(), ns)
         return ns[f"f_{n}"]
 
-    f_3 = _make_multi_param_fn(3)
-    f_10 = _make_multi_param_fn(10)
     f_25 = _make_multi_param_fn(25)
     f_50 = _make_multi_param_fn(50)
     f_100 = _make_multi_param_fn(100)
@@ -491,6 +506,26 @@ try:
         "500_params": f_500,
     }
 
+    _DIRECT_BATCH_RUNNERS = {}
+
+    def _get_direct_batch_runner(n_args):
+        runner = _DIRECT_BATCH_RUNNERS.get(n_args)
+        if runner is None:
+            unpack = ", ".join(f"a{i}" for i in range(n_args))
+            src = (
+                f"def _run(f, pool, cycles, perf_counter):\n"
+                f"    t0 = perf_counter()\n"
+                f"    for _ in range(cycles):\n"
+                f"        for {unpack} in pool:\n"
+                f"            f({unpack})\n"
+                f"    return perf_counter() - t0\n"
+            )
+            ns = {}
+            exec(src, ns)
+            runner = ns["_run"]
+            _DIRECT_BATCH_RUNNERS[n_args] = runner
+        return runner
+
     # --- Timing helper with distinct input pool iteration ---
     def timeit_diff(
         func,
@@ -506,6 +541,11 @@ try:
         and thermal drift. Returns (median_diff_ns, median_base_ns, median_func_ns).
         """
         pool_len = len(pool)
+        direct_runner = (
+            _get_direct_batch_runner(len(pool[0]))
+            if is_multi and pool and len(pool[0]) <= 15
+            else None
+        )
         # Warmup across the pool
         if is_multi:
             for obj in pool:
@@ -532,6 +572,11 @@ try:
         total_calls_per_batch = cycles * pool_len
 
         def run_batch(f):
+            if direct_runner is not None:
+                return (
+                    direct_runner(f, pool, cycles, time.perf_counter)
+                    / total_calls_per_batch
+                )
             t0 = time.perf_counter()
             if is_multi:
                 for _ in range(cycles):
@@ -990,8 +1035,22 @@ try:
                 _te_specialized._cpp = _te_orig_cpp_specialized
 
             if typ in MULTI_PARAM_FUNCS:
+                import types as _types
+
+                _orig = MULTI_PARAM_FUNCS[typ]
+                _clone = _types.FunctionType(
+                    _orig.__code__,
+                    _orig.__globals__,
+                    _orig.__name__,
+                    _orig.__defaults__,
+                    _orig.__closure__,
+                )
+                _clone.__annotations__ = dict(
+                    getattr(_orig, "__annotations__", {})
+                )
+                _clone.__kwdefaults__ = _orig.__kwdefaults__
                 return type_enforced.Enforcer(iterable_sample_pct=sample_pct)(
-                    MULTI_PARAM_FUNCS[typ]
+                    _clone
                 )
             if typ == "int_to_float":
 
