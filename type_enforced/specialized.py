@@ -1,3 +1,4 @@
+import abc
 import ast
 import inspect
 import textwrap
@@ -417,6 +418,23 @@ def _validate_variant_fallback(obj, obj_type, variant, sample_pct):
     return enf.__validate_collection_variant__(obj, obj_type, variant)
 
 
+_FINAL_TYPES = frozenset({bool, type(None), range, slice, memoryview})
+
+
+def _cache_abc_cls(fn, slot_sentinel, cache, cls):
+    if len(cache) == 0:
+        try:
+            co = fn.__code__
+            new_consts = tuple(
+                cls if c is slot_sentinel else c for c in co.co_consts
+            )
+            fn.__code__ = co.replace(co_consts=new_consts)
+        except Exception:
+            pass
+    if len(cache) < 64:
+        cache.add(cls)
+
+
 def _make_scalar_check_ast(
     var_expr,
     types_tuple,
@@ -426,8 +444,132 @@ def _make_scalar_check_ast(
     is_loop=False,
     isinstance_name="isinstance",
     type_name="type",
+    len_name="len",
+    inline_fn=None,
 ):
     var_class = ast.Attribute(value=var_expr, attr="__class__", ctx=ast.Load())
+    if (
+        len(types_tuple) == 1
+        and not is_loop
+        and type(types_tuple[0]) is abc.ABCMeta
+    ):
+        cache_name = f"{prefix}_abc_cache"
+        t0_name = f"{prefix}_t0"
+        ns[cache_name] = set()
+        ns[t0_name] = types_tuple[0]
+        if inline_fn is not None:
+            slot_name = f"{prefix}_abc_slot"
+            fn_name = f"{prefix}_abc_fn"
+            helper_name = f"{prefix}_abc_helper"
+            slot_sentinel = object()
+            ns[slot_name] = slot_sentinel
+            ns[fn_name] = inline_fn
+            ns[helper_name] = _cache_abc_cls
+            guard_test = ast.BoolOp(
+                op=ast.And(),
+                values=[
+                    ast.Compare(
+                        left=var_class,
+                        ops=[ast.IsNot()],
+                        comparators=[ast.Name(id=slot_name, ctx=ast.Load())],
+                    ),
+                    ast.Compare(
+                        left=var_class,
+                        ops=[ast.NotIn()],
+                        comparators=[ast.Name(id=cache_name, ctx=ast.Load())],
+                    ),
+                ],
+            )
+            cache_update = [
+                ast.Expr(
+                    value=ast.Call(
+                        func=ast.Name(id=helper_name, ctx=ast.Load()),
+                        args=[
+                            ast.Name(id=fn_name, ctx=ast.Load()),
+                            ast.Name(id=slot_name, ctx=ast.Load()),
+                            ast.Name(id=cache_name, ctx=ast.Load()),
+                            var_class,
+                        ],
+                        keywords=[],
+                    )
+                )
+            ]
+        else:
+            guard_test = ast.Compare(
+                left=var_class,
+                ops=[ast.NotIn()],
+                comparators=[ast.Name(id=cache_name, ctx=ast.Load())],
+            )
+            cache_update = [
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Call(
+                            func=ast.Name(id=len_name, ctx=ast.Load()),
+                            args=[ast.Name(id=cache_name, ctx=ast.Load())],
+                            keywords=[],
+                        ),
+                        ops=[ast.Lt()],
+                        comparators=[ast.Constant(value=64)],
+                    ),
+                    body=[
+                        ast.Expr(
+                            value=ast.Call(
+                                func=ast.Attribute(
+                                    value=ast.Name(
+                                        id=cache_name,
+                                        ctx=ast.Load(),
+                                    ),
+                                    attr="add",
+                                    ctx=ast.Load(),
+                                ),
+                                args=[var_class],
+                                keywords=[],
+                            )
+                        )
+                    ],
+                    orelse=[],
+                )
+            ]
+        return [
+            ast.If(
+                test=guard_test,
+                body=[
+                    ast.If(
+                        test=ast.UnaryOp(
+                            op=ast.Not(),
+                            operand=ast.Call(
+                                func=ast.Name(
+                                    id=isinstance_name, ctx=ast.Load()
+                                ),
+                                args=[
+                                    var_expr,
+                                    ast.Name(id=t0_name, ctx=ast.Load()),
+                                ],
+                                keywords=[],
+                            ),
+                        ),
+                        body=[fail_call],
+                        orelse=cache_update,
+                    )
+                ],
+                orelse=[],
+            )
+        ]
+    if len(types_tuple) == 1 and types_tuple[0] in _FINAL_TYPES:
+        t0_name = f"{prefix}_t0"
+        ns[t0_name] = types_tuple[0]
+        loc_name = f"__loc_{t0_name}" if is_loop else t0_name
+        return [
+            ast.If(
+                test=ast.Compare(
+                    left=var_class,
+                    ops=[ast.IsNot()],
+                    comparators=[ast.Name(id=loc_name, ctx=ast.Load())],
+                ),
+                body=[fail_call],
+                orelse=[],
+            )
+        ]
     if len(types_tuple) <= 3:
         comparators = []
         for j, t in enumerate(types_tuple):
@@ -1492,21 +1634,11 @@ def generate_type_check_ast(
                             orelse=[],
                         )
                     ]
-            elif sample_pct == 0:
-                rand_call = ast.Call(
-                    func=ast.Name(id="_random_set_item", ctx=ast.Load()),
-                    args=[var_expr],
-                    keywords=[],
-                )
-                content_check = ast.If(
-                    test=var_expr,
-                    body=[
-                        ast.Assign(
-                            targets=[ast.Name(id=loop_var_id, ctx=ast.Store())],
-                            value=rand_call,
-                        )
-                    ]
-                    + sub_checks,
+            elif sample_pct in ("first", "last", 0):
+                content_check = ast.For(
+                    target=ast.Name(id=loop_var_id, ctx=ast.Store()),
+                    iter=var_expr,
+                    body=sub_checks + [ast.Break()],
                     orelse=[],
                 )
             else:
@@ -1636,22 +1768,8 @@ def generate_type_check_ast(
                 body=checks_to_run,
                 orelse=[],
             )
-        elif sample_pct in ("first", "last"):
+        elif sample_pct in ("first", "last", 0):
             if k_checks and v_checks:
-                first_key_assign = ast.Assign(
-                    targets=[ast.Name(id=k_var_id, ctx=ast.Store())],
-                    value=ast.Call(
-                        func=ast.Name(id="next", ctx=ast.Load()),
-                        args=[
-                            ast.Call(
-                                func=ast.Name(id="iter", ctx=ast.Load()),
-                                args=[var_expr],
-                                keywords=[],
-                            )
-                        ],
-                        keywords=[],
-                    ),
-                )
                 val_assign = ast.Assign(
                     targets=[ast.Name(id=v_var_id, ctx=ast.Store())],
                     value=ast.Subscript(
@@ -1660,36 +1778,17 @@ def generate_type_check_ast(
                         ctx=ast.Load(),
                     ),
                 )
-                content_check = ast.If(
-                    test=var_expr,
-                    body=[first_key_assign]
-                    + k_checks
-                    + [val_assign]
-                    + v_checks,
+                content_check = ast.For(
+                    target=ast.Name(id=k_var_id, ctx=ast.Store()),
+                    iter=var_expr,
+                    body=k_checks + [val_assign] + v_checks + [ast.Break()],
                     orelse=[],
                 )
             else:
-                content_check = ast.If(
-                    test=var_expr,
-                    body=[
-                        ast.Assign(
-                            targets=[item_target],
-                            value=ast.Call(
-                                func=ast.Name(id="next", ctx=ast.Load()),
-                                args=[
-                                    ast.Call(
-                                        func=ast.Name(
-                                            id="iter", ctx=ast.Load()
-                                        ),
-                                        args=[dict_iter_call],
-                                        keywords=[],
-                                    )
-                                ],
-                                keywords=[],
-                            ),
-                        )
-                    ]
-                    + checks_to_run,
+                content_check = ast.For(
+                    target=item_target,
+                    iter=dict_iter_call,
+                    body=checks_to_run + [ast.Break()],
                     orelse=[],
                 )
         elif sample_pct == "bookend":
@@ -2461,21 +2560,24 @@ class _ReturnTransformer(ast.NodeTransformer):
         val_expr = (
             node.value if node.value is not None else ast.Constant(value=None)
         )
-        checks = self.make_ret_check(val_expr)
-        if not checks:
-            return node
         if isinstance(val_expr, (ast.Name, ast.Constant)):
+            checks = self.make_ret_check(val_expr)
+            if not checks:
+                return node
             stmts = list(checks)
             stmts.append(ast.Return(value=val_expr))
         else:
             res_var = ast.Name(id="__enf_res__", ctx=ast.Load())
+            checks = self.make_ret_check(res_var)
+            if not checks:
+                return node
             stmts = [
                 ast.Assign(
                     targets=[ast.Name(id="__enf_res__", ctx=ast.Store())],
                     value=val_expr,
                 )
             ]
-            stmts.extend(self.make_ret_check(res_var))
+            stmts.extend(checks)
             stmts.append(ast.Return(value=res_var))
         for s in stmts:
             ast.copy_location(s, node)
@@ -2538,23 +2640,39 @@ def build_inlined_code(enforcer, fn):
     isinstance_name = f"{prefix}_isinstance"
     type_name = f"{prefix}_type"
     callable_name = f"{prefix}_callable"
+    len_name = f"{prefix}_len"
 
     ns = {
         isinstance_name: isinstance,
         type_name: type,
         callable_name: callable,
+        len_name: len,
         f"{prefix}_check_fn": enforcer.__check_type__,
     }
+    col_builtins = None
 
     check_stmts = []
 
     co = fn.__code__
-    if co.co_flags & (0x04 | 0x08):
-        return None
+    has_varargs = bool(co.co_flags & 0x04)
+    has_varkw = bool(co.co_flags & 0x08)
     total_args = co.co_argcount + co.co_kwonlyargcount
-    if total_args > 3:
+    if has_varargs or has_varkw:
+        if _cpp is not None:
+            return None
+        extra_idx = total_args
+        if has_varargs:
+            if co.co_varnames[extra_idx] in checkable:
+                return None
+            extra_idx += 1
+        if has_varkw:
+            if co.co_varnames[extra_idx] in checkable:
+                return None
+    max_inline_args = 3 if _cpp is not None else 12
+    if total_args > max_inline_args:
         return None
     param_names = list(co.co_varnames[:total_args])
+    param_names_set = set(param_names)
     first_p = param_names[0] if param_names else None
 
     for p in param_names:
@@ -2591,6 +2709,8 @@ def build_inlined_code(enforcer, fn):
                     f"{prefix}_{p}",
                     isinstance_name=isinstance_name,
                     type_name=type_name,
+                    len_name=len_name,
+                    inline_fn=fn,
                 )
             )
         elif is_uninitialized_class_type(exp):
@@ -2656,6 +2776,61 @@ def build_inlined_code(enforcer, fn):
                 orelse=[],
             )
             check_stmts.append(chk)
+        elif _cpp is None and can_specialize_type(exp):
+            if col_builtins is None:
+                col_builtins = {
+                    "isinstance": isinstance,
+                    "len": len,
+                    "range": range,
+                    "set": set,
+                    "map": map,
+                    "type": type,
+                    "list": list,
+                    "dict": dict,
+                    "tuple": tuple,
+                    "islice": islice,
+                    "enumerate": enumerate,
+                    "next": next,
+                    "iter": iter,
+                    "reversed": reversed,
+                    "int": int,
+                    "max": max,
+                    "callable": callable,
+                    "KeyError": KeyError,
+                    "_choice": _choice,
+                    "_fast_quasi_rand": _fast_quasi_rand,
+                    "_random_set_item": _random_set_item,
+                    "_log_count": _log_count,
+                    "_get_sample_indices": enforcer.__get_sample_indices__,
+                    "_get_sample_keys": enforcer.__get_sample_keys__,
+                    "_check_fn": type(enforcer).__check_type__,
+                    "__enf_self__": enforcer,
+                }
+                if param_names_set & col_builtins.keys():
+                    return None
+                ns.update(col_builtins)
+            col_fail_call = ast.Expr(
+                value=ast.Call(
+                    func=ast.Name(id="_check_fn", ctx=ast.Load()),
+                    args=[
+                        ast.Name(id="__enf_self__", ctx=ast.Load()),
+                        var_name,
+                        ast.Name(id=f"{prefix}_exp_{p}", ctx=ast.Load()),
+                        ast.Constant(value=p),
+                    ],
+                    keywords=[],
+                )
+            )
+            check_stmts.extend(
+                generate_type_check_ast(
+                    var_name,
+                    exp,
+                    col_fail_call,
+                    ns,
+                    f"{prefix}_{p}",
+                    enforcer.__iterable_sample_pct__,
+                )
+            )
         else:
             return None
 
@@ -2767,6 +2942,34 @@ def build_inlined_code(enforcer, fn):
                     if isinstance(res_expr.value, ret_types_tuple):
                         return []
                     return [make_fail_ret(res_expr)]
+                if (
+                    (
+                        isinstance(res_expr, ast.JoinedStr)
+                        and issubclass(str, ret_types_tuple)
+                    )
+                    or (
+                        isinstance(res_expr, (ast.List, ast.ListComp))
+                        and issubclass(list, ret_types_tuple)
+                    )
+                    or (
+                        isinstance(res_expr, (ast.Dict, ast.DictComp))
+                        and issubclass(dict, ret_types_tuple)
+                    )
+                    or (
+                        isinstance(res_expr, (ast.Set, ast.SetComp))
+                        and issubclass(set, ret_types_tuple)
+                    )
+                    or (
+                        isinstance(res_expr, ast.Tuple)
+                        and issubclass(tuple, ret_types_tuple)
+                    )
+                    or (
+                        isinstance(res_expr, ast.UnaryOp)
+                        and isinstance(res_expr.op, ast.Not)
+                        and issubclass(bool, ret_types_tuple)
+                    )
+                ):
+                    return []
                 return _make_scalar_check_ast(
                     res_expr,
                     ret_types_tuple,
@@ -2775,6 +2978,8 @@ def build_inlined_code(enforcer, fn):
                     f"{prefix}_ret",
                     isinstance_name=isinstance_name,
                     type_name=type_name,
+                    len_name=len_name,
+                    inline_fn=fn,
                 )
 
         elif is_uninitialized_class_type(ret_exp):

@@ -81,8 +81,8 @@ When modifying C++ code (`type_enforced/cpp/`) or resolving C++ build issues:
 ### Key Files
 
 **`enforcer.py`** — the heart of the library:
-- `Enforcer` — public decorator (wrapped with `Partial` to allow `@Enforcer` or `@Enforcer()`). When applied to a class, recursively wraps all annotated methods. When applied to a function/method, returns a `FunctionMethodEnforcer`.
-- `FunctionMethodEnforcer` — wraps a single callable. Lazily parses type hints on first call, compiles specialized AST validator routines or dispatches to C++ extension.
+- `Enforcer` — public decorator (wrapped with `Partial` to allow `@Enforcer` or `@Enforcer()`). When applied to a class, recursively wraps all annotated methods and installs a C-level `tp_init` fast path for `__init__` when C++ is active. When applied to a function/method, returns an inlined `FunctionType` or a `FunctionMethodEnforcer` (both satisfy `isinstance(..., FunctionMethodEnforcer)`).
+- `FunctionMethodEnforcer` — wraps a single callable (with C-level `tp_descr_get` binding when C++ is active). Lazily parses type hints on first call, compiles specialized AST validator routines or dispatches to C++ extension.
 
 **`specialized.py`** — dynamic AST compilation:
 - Generates high-performance Python AST validator functions for annotated types, inlining fast type checks and calling C++ extension validators when available.

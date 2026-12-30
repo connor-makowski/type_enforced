@@ -55,6 +55,7 @@ public:
 
 void init_validator_type(PyObject* m);
 void init_fast_call_type(PyObject* m);
+bool install_fast_init(nb::handle cls);
 nb::object create_validator(nb::handle spec, nb::handle sample_pct);
 nb::object create_fast_call(
     nb::handle self_enforcer,

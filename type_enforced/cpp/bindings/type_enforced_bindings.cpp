@@ -13,6 +13,9 @@ NB_MODULE(cpp, m) {
     m.def("create_validator", &type_enforced::create_validator,
           nb::arg("spec"), nb::arg("sample_pct") = nb::none());
 
+    m.def("install_fast_init", &type_enforced::install_fast_init,
+          nb::arg("cls"));
+
     m.def("create_fast_call", &type_enforced::create_fast_call,
           nb::arg("self_enforcer"), nb::arg("fn"), nb::arg("pos_param_names"),
           nb::arg("pos_param_specs"), nb::arg("pos_param_exps"),
