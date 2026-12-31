@@ -2651,12 +2651,22 @@ static void fast_call_dealloc(PyObject* self) {
     Py_TYPE(self)->tp_free(self);
 }
 
+static PyObject* s_method_type = nullptr;
+
 static PyObject* fast_call_descr_get(PyObject* self, PyObject* obj, PyObject* /*type*/) {
     if (obj == nullptr) {
         Py_INCREF(self);
         return self;
     }
-    return PyMethod_New(self, obj);
+    if (__builtin_expect(s_method_type == nullptr, 0)) {
+        PyObject* types_mod = PyImport_ImportModule("types");
+        if (!types_mod) return nullptr;
+        s_method_type = PyObject_GetAttrString(types_mod, "MethodType");
+        Py_DECREF(types_mod);
+        if (!s_method_type) return nullptr;
+    }
+    PyObject* args[2] = {self, obj};
+    return PyObject_Vectorcall(s_method_type, args, 2, nullptr);
 }
 
 static PyObject* fast_call_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
